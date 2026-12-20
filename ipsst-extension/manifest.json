@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "IPSST Mesa de Entrada",
+  "version": "0.1.0",
+  "description": "Atajo de teclado para tareas repetitivas en el sistema de expedientes del IPSST.",
+  "permissions": ["storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://webinterna.ipsst.local:8080/expedientes/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["config.js", "lib/dom.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+# Saved pages contain real expediente data.
+test-pages/
+
+# Local notes / plan for Claude, not part of the repo.
+CLAUDE.md
+
+# Visual Studio
+.vs/
