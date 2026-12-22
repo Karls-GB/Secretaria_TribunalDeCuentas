@@ -2,11 +2,19 @@
 // Each page load reads the task state from the background and continues the
 // current step, so the flow survives GeneXus postbacks and navigations.
 //
-// Flow (prototype):
-//   step 'search'      page 1: fill W0007_TEXTOBUSQUEDA, click Buscar
-//   step 'pickRow'     page 2: wait for grid; exactly 1 result = found; click W0007_DISPLAY_0001
-//   step 'readDetails' page 3: read expediente data -> confirmation view
-//   confirm            (prototype) nothing is submitted yet
+// Flow (Reingreso from Tribunal de Cuentas):
+//   step 'search'        page 1: fill W0007_TEXTOBUSQUEDA, click Buscar
+//   step 'pickRow'       page 2: wait for grid; exactly 1 result = found; click W0007_DISPLAY_0001
+//   step 'readDetails'   page 3: estado must be FUERA DE LA INSTITUCION -> confirmation view
+//   --- user confirms (Enter) ---
+//   step 'reingresar'    page 3: click BTN_PASEEXT; its confirm() is accepted by page-hooks.js
+//   step 'fillReingreso' page 4: put the observation in "Obser. del Pase", click Reingresar
+//   step 'checkResult'   final page: estado no longer FUERA DE LA INSTITUCION = success
+//
+// Session expired (a step lands on the login page): phase 'waitLogin'. The first
+// non-login page loaded afterwards means the user logged in, and the task restarts
+// from the search. If the user had already confirmed, it continues to the reingreso
+// on its own (only if page 3 shows the same number and the estado is still valid).
 
 (() => {
   if (window.__ipsstExtLoaded) return;
@@ -19,6 +27,9 @@
   const IDLE = 'idle';
   const BUSY = 'busy';
   const CONFIRM = 'confirm';
+  const WAIT_LOGIN = 'waitLogin';
+
+  const onLoginPage = location.pathname.toLowerCase().includes(C.selectors.loginPage);
 
   let state = {};
   let ui = null;
@@ -85,12 +96,13 @@
     .title { font-weight: 600; color: #1f4e8c; margin-bottom: 10px; display: flex; justify-content: space-between; }
     .key { font: 12px monospace; background: #e8eef7; border-radius: 4px; padding: 2px 6px; }
     label { display: block; font-size: 13px; color: #444; margin-bottom: 8px; }
-    input {
+    input, select {
       display: block; width: 100%; box-sizing: border-box; margin-top: 3px;
       font: 17px "Segoe UI", Arial, sans-serif; padding: 6px 8px;
-      border: 1px solid #999; border-radius: 4px;
+      border: 1px solid #999; border-radius: 4px; background: #fff; color: #1a1a1a;
     }
-    input:focus { outline: 2px solid #1f4e8c; border-color: #1f4e8c; }
+    input:focus, select:focus { outline: 2px solid #1f4e8c; border-color: #1f4e8c; }
+    select.empty { color: #888; }
     input.exp { font-family: Consolas, monospace; font-size: 19px; }
     .hint { font-size: 12px; color: #777; margin-top: 6px; }
     .busy { display: flex; align-items: center; gap: 10px; font-size: 17px; padding: 10px 0; }
@@ -113,6 +125,7 @@
     .msg.ok { background: #e3f4e8; color: #17602d; }
     .msg.error { background: #fde4e4; color: #9b1c1c; }
     .msg.info { background: #eef1f5; color: #333; }
+    .msg.warn { background: #fff3cd; color: #7a5200; }
   `;
 
   function mount() {
@@ -129,7 +142,10 @@
             <input class="exp" autocomplete="off" spellcheck="false">
           </label>
           <label>Observación
-            <input class="obs" autocomplete="off">
+            <select class="obs-sel"></select>
+          </label>
+          <label>Otra observación
+            <input class="obs-text" autocomplete="off" placeholder="Escribir si no se eligió una de la lista">
           </label>
           <div class="hint">Enter = Buscar · Esc = Cerrar</div>
         </div>
@@ -156,21 +172,65 @@
       panel: q('.panel'),
       views: { form: q('.view.form'), busy: q('.view.busy'), confirm: q('.view.confirm') },
       exp: q('input.exp'),
-      obs: q('input.obs'),
+      obsSel: q('select.obs-sel'),
+      obsText: q('input.obs-text'),
       busyText: q('.busytext'),
       data: q('dl.data'),
       ok: q('button.ok'),
       msg: q('.msg'),
     };
     ui.ok.addEventListener('click', guard(confirmTask));
+
+    // Observation list: an empty "— Otra —" entry plus the configured texts.
+    const none = new Option('— Otra —', '');
+    ui.obsSel.append(none, ...C.observationOptions.map((t) => new Option(t, t)));
+
+    // The list and the text field are mutually exclusive: using one clears the other.
+    // (Only on an actual change, so tabbing through erases nothing.)
+    ui.obsSel.addEventListener('change', () => {
+      if (ui.obsSel.value) ui.obsText.value = '';
+      markEmptySelect();
+    });
+    ui.obsText.addEventListener('input', () => {
+      if (ui.obsText.value) ui.obsSel.value = '';
+      markEmptySelect();
+    });
     document.documentElement.appendChild(host);
     return ui;
+  }
+
+  // ---------------------------------------------------------------- observation
+
+  const defaultObservation = () => C.observationOptions[0];
+
+  // The observation to send: the chosen list entry, or else the typed text.
+  function getObservacion() {
+    return ui.obsSel.value || ui.obsText.value.trim();
+  }
+
+  // Show a stored observation: in the list if it is one of its entries, else as typed text.
+  function setObservacion(value) {
+    if (C.observationOptions.includes(value)) {
+      ui.obsSel.value = value;
+      ui.obsText.value = '';
+    } else {
+      ui.obsSel.value = '';
+      ui.obsText.value = value || '';
+    }
+    markEmptySelect();
+  }
+
+  function markEmptySelect() {
+    ui.obsSel.classList.toggle('empty', !ui.obsSel.value);
   }
 
   const BUSY_TEXT = {
     search: 'Buscando expediente…',
     pickRow: 'Buscando en resultados…',
     readDetails: 'Abriendo expediente…',
+    reingresar: 'Reingresando expediente…',
+    fillReingreso: 'Cargando observación…',
+    checkResult: 'Verificando resultado…',
   };
 
   function render() {
@@ -188,7 +248,7 @@
 
     if (p === IDLE) {
       ui.exp.value = state.expediente ?? '';
-      ui.obs.value = state.observacion ?? C.defaultObservation;
+      setObservacion(state.observacion ?? defaultObservation());
     }
     if (p === BUSY) {
       ui.busyText.textContent = BUSY_TEXT[state.step] || 'Cargando…';
@@ -227,7 +287,8 @@
   }
 
   function refocus() {
-    if (!ui || !state.open) return;
+    // On the login page, never take focus away from the login form.
+    if (!ui || !state.open || onLoginPage || phase() === WAIT_LOGIN) return;
     const p = phase();
     if (p === IDLE) {
       ui.exp.focus();
@@ -272,8 +333,17 @@
   }
 
   function onGlobalKey(e) {
+    // Waiting for login: Esc (anywhere) cancels the automatic retry.
+    if (e.key === 'Escape' && phase() === WAIT_LOGIN && !isStale()) {
+      e.preventDefault();
+      e.stopPropagation();
+      guard(cancelRetry)();
+      return;
+    }
+    // On the login page Enter belongs to the login form.
     if (e.key === 'Enter' && !e.ctrlKey && !e.altKey && !e.metaKey
-        && overlayVisible() && !focusInOverlay()) {
+        && overlayVisible() && !focusInOverlay()
+        && !onLoginPage && phase() !== WAIT_LOGIN) {
       return onGlobalEnter(e);
     }
     if (e.key !== C.fKey || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
@@ -301,7 +371,7 @@
       cycleFocus(e.shiftKey);
       return;
     }
-    if (p === BUSY) {
+    if (p === BUSY || p === WAIT_LOGIN) {
       if (e.key !== C.fKey) e.preventDefault();
       return;
     }
@@ -326,7 +396,7 @@
 
   function cycleFocus(backwards) {
     const p = phase();
-    const order = p === IDLE ? [ui.exp, ui.obs] : p === CONFIRM ? [ui.ok] : [];
+    const order = p === IDLE ? [ui.exp, ui.obsSel, ui.obsText] : p === CONFIRM ? [ui.ok] : [];
     if (order.length === 0) return;
     const i = order.indexOf(ui.root.activeElement);
     const step = backwards ? -1 : 1;
@@ -342,7 +412,7 @@
       render();
     } else if (phase() === IDLE) {
       // Keep what the user typed for the next time it opens.
-      await update({ open: false, expediente: ui.exp.value, observacion: ui.obs.value });
+      await update({ open: false, expediente: ui.exp.value, observacion: getObservacion() });
       render();
     }
     // BUSY / CONFIRM: ignore the F-key.
@@ -360,16 +430,25 @@
       ui.exp.select();
       return;
     }
+    const observacion = getObservacion();
+    if (!observacion) {
+      setMessage({ kind: 'error', text: 'Elija una observación de la lista o escriba otra.' });
+      ui.obsSel.focus();
+      return;
+    }
     actionLock = true;
     try {
       await update({
         phase: BUSY,
         step: 'search',
         expediente: exp,
-        observacion: ui.obs.value,
+        observacion,
         data: null,
         message: null,
         navigatedToSearch: false,
+        confirmedNumero: null,
+        autoSubmit: false,
+        resumeMode: null,
         deadline: Date.now() + C.taskTimeoutMs,
       });
     } finally {
@@ -383,20 +462,19 @@
     if (actionLock || phase() !== CONFIRM) return;
     actionLock = true;
     try {
-      const shown = state.data?.numero || state.expediente;
-      // PROTOTYPE: the real submit (e.g. adding the observation) goes here.
       await update({
-        phase: IDLE,
-        step: null,
-        data: null,
-        expediente: '',
-        observacion: C.defaultObservation,
-        message: { kind: 'ok', text: `✓ ${shown} confirmado (prototipo: no se envió nada).` },
+        phase: BUSY,
+        step: 'reingresar',
+        // Remembered in case the session expires: after login, the reingreso
+        // continues on its own only for this same expediente.
+        confirmedNumero: state.data?.numero || null,
+        deadline: Date.now() + C.taskTimeoutMs,
       });
     } finally {
       actionLock = false;
     }
     render();
+    runStep().catch(handleError);
   }
 
   async function cancelTask() {
@@ -407,11 +485,66 @@
         phase: IDLE,
         step: null,
         data: null,
-        message: { kind: 'info', text: 'Cancelado. No se envió nada.' },
+        message: { kind: 'info', text: 'Cancelado.' },
       });
     } finally {
       actionLock = false;
     }
+    render();
+  }
+
+  // ---------------------------------------------------------------- session expired
+
+  // A step landed on the login page. Wait for the user to log in, then retry.
+  async function sessionExpired() {
+    clearWatchdog();
+    const numero = state.data?.numero || state.confirmedNumero || state.expediente;
+    const step = state.step;
+
+    if (step === 'checkResult') {
+      // "Reingresar" on page 4 was clicked: unknown whether it went through. Don't retry.
+      return fail(`La sesión expiró al reingresar ${numero}. Verifique el expediente antes de reintentar.`);
+    }
+
+    // Already confirmed (clicked "Reingr. Expte.") -> continue the reingreso after login.
+    // Otherwise -> search again and stop at the confirmation.
+    const submit = !!state.confirmedNumero && (step === 'reingresar' || step === 'fillReingreso');
+    const what = submit ? `el reingreso de ${numero} continuará` : `la búsqueda de ${numero} se reanudará`;
+    await update({
+      phase: WAIT_LOGIN,
+      step: null,
+      resumeMode: submit ? 'submit' : 'confirm',
+      message: { kind: 'warn', text: `La sesión expiró. Inicie sesión nuevamente` },
+    });
+    render();
+  }
+
+  // First non-login page after the session expired: the user is logged in again.
+  async function resumeAfterLogin() {
+    const autoSubmit = state.resumeMode === 'submit';
+    await update({
+      phase: BUSY,
+      step: 'search',
+      navigatedToSearch: false,
+      data: null,
+      message: null,
+      autoSubmit,
+      resumeMode: null,
+      deadline: Date.now() + C.taskTimeoutMs,
+    });
+    render();
+    await runStep();
+  }
+
+  async function cancelRetry() {
+    await update({
+      phase: IDLE,
+      step: null,
+      resumeMode: null,
+      autoSubmit: false,
+      confirmedNumero: null,
+      message: { kind: 'info', text: 'Reintento cancelado. No se envió nada.' },
+    });
     render();
   }
 
@@ -436,13 +569,14 @@
 
   async function runStep() {
     try {
-      if (location.pathname.toLowerCase().includes(S.loginPage)) {
-        return fail('La sesión expiró. Inicie sesión y vuelva a intentar.');
-      }
+      if (onLoginPage) return await sessionExpired();
       switch (state.step) {
         case 'search': return await stepSearch();
         case 'pickRow': return await stepPickRow();
         case 'readDetails': return await stepReadDetails();
+        case 'reingresar': return await stepReingresar();
+        case 'fillReingreso': return await stepFillReingreso();
+        case 'checkResult': return await stepCheckResult();
         default: return fail(`Paso desconocido: ${state.step}`);
       }
     } catch (err) {
@@ -497,8 +631,110 @@
     const data = {};
     for (const [key, selector] of Object.entries(sel)) data[key] = D.read(selector);
 
+    if (data.estado.toUpperCase() !== S.requiredEstado) {
+      return fail(`No se puede reingresar. El expediente no se encuentra fuera de la institucion`);
+    }
+
+    // Retry after the session expired, and the user had already confirmed this
+    // same expediente: continue straight to the reingreso.
+    if (state.autoSubmit) {
+      if (data.numero && data.numero === state.confirmedNumero) {
+        await update({ step: 'reingresar', data, autoSubmit: false });
+        return stepReingresar();
+      }
+      // Different number: don't continue on our own, ask again.
+      await update({
+        phase: CONFIRM, step: null, data, autoSubmit: false,
+        message: { kind: 'warn', text: 'Se volvió a buscar tras iniciar sesión. Confirme de nuevo.' },
+      });
+      return render();
+    }
+
     await update({ phase: CONFIRM, step: null, data });
     render();
+  }
+
+  // Page 3, after the user confirmed: click "Reingr. Expte.".
+  async function stepReingresar() {
+    const button = D.$(S.reingresoButton);
+    if (!button) return fail('No se encontró el botón "Reingr. Expte." en la página del expediente.');
+    const estado = D.read(S.detail.estado).toUpperCase();
+    if (estado !== S.requiredEstado) {
+      return fail(`El estado cambió a "${estado}". No se reingresó nada.`);
+    }
+
+    // Advance the step BEFORE clicking: the click leaves this page.
+    await update({ step: 'fillReingreso' });
+    render();
+    armWatchdog();
+    // Let page-hooks.js accept the site's "¿Desea Reingresar...?" dialog, once.
+    const root = document.documentElement;
+    root.dataset.ipsstAutoConfirm = S.reingresoConfirmText;
+    try {
+      D.click(button); // the onclick (and its confirm()) runs synchronously here
+    } finally {
+      delete root.dataset.ipsstAutoConfirm;
+    }
+  }
+
+  // Page 4: fill "Obser. del Pase" and click "Reingresar". Everything else stays as is.
+  async function stepFillReingreso() {
+    const R = S.reingreso;
+    await D.waitFor(() => D.$(R.observaciones) || D.$(S.errorViewer), {
+      timeout: C.gridTimeoutMs, interval: C.pollMs, what: 'el formulario de reingreso',
+    });
+    const textarea = D.$(R.observaciones);
+    const submit = D.$(R.submit);
+    if (!textarea || !submit) {
+      return fail(siteError() || 'No se abrió el formulario de reingreso.');
+    }
+
+    // Safety: this form must belong to the expediente the user confirmed.
+    const numero = D.read(R.numero);
+    if (numero && state.data?.numero && numero !== state.data.numero) {
+      return fail(`El formulario de reingreso es de otro expediente (${numero}). No se envió nada.`);
+    }
+
+    D.setValue(textarea, state.observacion ?? '');
+    await update({ step: 'checkResult' });
+    render();
+    armWatchdog();
+    D.click(submit);
+  }
+
+  // Final page: success when the expediente is no longer FUERA DE LA INSTITUCION.
+  async function stepCheckResult() {
+    const numero = state.data?.numero || state.expediente;
+    if (D.$(S.reingreso.submit)) {
+      // Still on the form: the site rejected it.
+      return fail(siteError() || `El sitio no aceptó el reingreso de ${numero}. Reintente nuevamente.`);
+    }
+    const estado = D.read(S.detail.estado).toUpperCase();
+    if (!estado) {
+      return fail(`No se pudo verificar el resultado de ${numero}. Revise la página.`);
+    }
+    if (estado === S.requiredEstado) {
+      return fail(`${numero} sigue "${estado}". Revise la página.`);
+    }
+
+    clearWatchdog();
+    await update({
+      phase: IDLE,
+      step: null,
+      data: null,
+      expediente: '',
+      observacion: defaultObservation(),
+      message: { kind: 'ok', text: `✓ ${numero} reingresado (estado: ${estado}).` },
+    });
+    render();
+  }
+
+  // Text of GeneXus error messages on the page, if any.
+  function siteError() {
+    return [...document.querySelectorAll(S.errorViewer)]
+      .map((el) => el.textContent.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' ');
   }
 
   // ---------------------------------------------------------------- init
@@ -510,9 +746,22 @@
     window.addEventListener('load', () => setTimeout(refocus, 50));
 
     state = (await send({ type: 'get' })) || {};
+
+    // Session expired while the confirmation was on screen (e.g. page reloaded).
+    if (onLoginPage && phase() === CONFIRM) {
+      await update({ step: null, confirmedNumero: null });
+      return sessionExpired();
+    }
+    if (phase() === WAIT_LOGIN) {
+      render();
+      if (!onLoginPage) await resumeAfterLogin();
+      return;
+    }
+
     render();
 
     if (phase() === BUSY) {
+      if (onLoginPage) return sessionExpired();
       if (state.deadline && Date.now() > state.deadline) {
         return fail('Tiempo agotado. Intente de nuevo.');
       }
